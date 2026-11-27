@@ -22,7 +22,7 @@ use rustix::fd::{AsFd, OwnedFd};
 #[cfg(unix)]
 use rustix::ffi::CStr;
 #[cfg(unix)]
-use rustix::fs::{openat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
+use rustix::fs::{fstat, openat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
 #[cfg(target_os = "linux")]
 use rustix::fs::{fadvise, statx, Advice, RawDir, StatxFlags};
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -403,6 +403,25 @@ fn read_file_into<Fd: AsFd>(dirfd: Fd, path: &CStr, fb: &mut Vec<u8>) -> bool {
 
     loop {
         if fb.len() == fb.capacity() {
+            if fb.len() == 131_072
+                && let Ok(st) = fstat(&fd)
+                && st.st_size > 131_072
+            {
+                let expected = st.st_size as usize;
+                fb.reserve_exact(expected - fb.len());
+                while fb.len() < expected {
+                    match read(&fd, spare_capacity(fb)) {
+                        Ok(0) => return true,
+                        Ok(_) => {}
+                        Err(Errno::INTR) => continue,
+                        Err(_) => {
+                            fb.clear();
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
             fb.reserve(fb.capacity());
         }
         match read(&fd, spare_capacity(fb)) {
@@ -2119,6 +2138,7 @@ fn parse_cli_args(args: &[std::ffi::OsString]) -> (&OsStr, LangMask, Vec<LangId>
 
 fn main() {
     let start = Instant::now();
+    lang::init_specs();
     let args: Vec<_> = env::args_os().collect();
     let (target_os, enabled_mask, selected_langs, output_format, hidden, sort, top) = parse_cli_args(&args);
     let target_bytes = target_os.as_encoded_bytes();
@@ -2364,14 +2384,14 @@ mod tests {
     use std::fs;
 
     fn find_c_kw_id(name: &str) -> usize {
-        lang::c::KEYWORD_NAMES
+        lang::LangStats::keyword_names(LangId::C)
             .iter()
             .position(|&kw| kw == name)
             .unwrap()
     }
 
     fn find_cpp_kw_id(name: &str) -> usize {
-        lang::cpp::KEYWORD_NAMES
+        lang::LangStats::keyword_names(LangId::Cpp)
             .iter()
             .position(|&kw| kw == name)
             .unwrap()
@@ -2440,50 +2460,50 @@ mod tests {
         assert_eq!(totals.files_processed[c_idx], 2);
         assert_eq!(totals.files_found[ch_idx], 1);
         assert_eq!(totals.files_processed[ch_idx], 1);
-        assert_eq!(totals.lang_stats.c.lines_processed, 2);
-        assert_eq!(totals.lang_stats.c_header.lines_processed, 1);
-        assert_eq!(totals.lang_stats.c.total_keywords, 11);
-        assert_eq!(totals.lang_stats.c_header.total_keywords, 4);
-        assert_eq!(totals.lang_stats.c.keyword_counts[find_c_kw_id("int")], 1);
-        assert_eq!(totals.lang_stats.c_header.keyword_counts[find_c_kw_id("int")], 1);
-        assert_eq!(totals.lang_stats.c.keyword_counts[find_c_kw_id("void")], 2);
+        assert_eq!(totals.lang_stats.lines(LangId::C), 2);
+        assert_eq!(totals.lang_stats.lines(LangId::CHeader), 1);
+        assert_eq!(totals.lang_stats.total_keywords(LangId::C), 11);
+        assert_eq!(totals.lang_stats.total_keywords(LangId::CHeader), 4);
+        assert_eq!(totals.lang_stats.keyword_counts(LangId::C)[find_c_kw_id("int")], 1);
+        assert_eq!(totals.lang_stats.keyword_counts(LangId::CHeader)[find_c_kw_id("int")], 1);
+        assert_eq!(totals.lang_stats.keyword_counts(LangId::C)[find_c_kw_id("void")], 2);
         assert_eq!(
-            totals.lang_stats.c.keyword_counts[find_c_kw_id("return")],
+            totals.lang_stats.keyword_counts(LangId::C)[find_c_kw_id("return")],
             2
         );
-        assert_eq!(totals.lang_stats.c.keyword_counts[find_c_kw_id("true")], 1);
-        assert_eq!(totals.lang_stats.c.keyword_counts[find_c_kw_id("false")], 1);
+        assert_eq!(totals.lang_stats.keyword_counts(LangId::C)[find_c_kw_id("true")], 1);
+        assert_eq!(totals.lang_stats.keyword_counts(LangId::C)[find_c_kw_id("false")], 1);
         assert_eq!(
-            totals.lang_stats.c_header.keyword_counts[find_c_kw_id("constexpr")],
+            totals.lang_stats.keyword_counts(LangId::CHeader)[find_c_kw_id("constexpr")],
             1
         );
 
         assert_eq!(totals.files_found[cpp_idx], 1);
         assert_eq!(totals.files_processed[cpp_idx], 1);
-        assert_eq!(totals.lang_stats.cpp.lines_processed, 1);
-        assert_eq!(totals.lang_stats.cpp.total_keywords, 6);
+        assert_eq!(totals.lang_stats.lines(LangId::Cpp), 1);
+        assert_eq!(totals.lang_stats.total_keywords(LangId::Cpp), 6);
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("namespace")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("namespace")],
             1
         );
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("class")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("class")],
             1
         );
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("final")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("final")],
             1
         );
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("public")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("public")],
             1
         );
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("void")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("void")],
             1
         );
         assert_eq!(
-            totals.lang_stats.cpp.keyword_counts[find_cpp_kw_id("override")],
+            totals.lang_stats.keyword_counts(LangId::Cpp)[find_cpp_kw_id("override")],
             1
         );
 
@@ -2720,8 +2740,8 @@ key=val
         let c_idx = LangId::C as usize;
         assert_eq!(totals.files_found[c_idx], (file_count + 1) as i64);
         assert_eq!(totals.files_processed[c_idx], (file_count + 1) as i64);
-        assert_eq!(totals.lang_stats.c.lines_processed, (file_count * 2) as i64);
-        assert_eq!(totals.lang_stats.c.total_keywords, (file_count * 2) as i64);
+        assert_eq!(totals.lang_stats.lines(LangId::C), (file_count * 2) as i64);
+        assert_eq!(totals.lang_stats.total_keywords(LangId::C), (file_count * 2) as i64);
 
         let disabled_sched = WorkScheduler::new(tmp_dir.as_bytes(), LangMask::ZERO, true);
         let disabled_res = unified_worker_proc(&disabled_sched);
@@ -3080,12 +3100,7 @@ key=val
 
         let mut dummy_totals = WorkerResult::default();
         dummy_totals.files_processed[LangId::Rust as usize] = 2;
-        dummy_totals.lang_stats.rust.lines_processed = 100;
-        dummy_totals.lang_stats.rust.code_lines = 80;
-        dummy_totals.lang_stats.rust.comment_lines = 10;
-        dummy_totals.lang_stats.rust.blank_lines = 10;
-        dummy_totals.lang_stats.rust.total_keywords = 1;
-        dummy_totals.lang_stats.rust.keyword_counts[0] = 1;
+        dummy_totals.lang_stats.set_for_test(LangId::Rust, 100, 80, 10, 10, 1, 1);
 
         let mut csv_buf = Vec::new();
         write_summary_csv(&mut csv_buf, &dummy_totals, SortColumn::Keywords, None);
